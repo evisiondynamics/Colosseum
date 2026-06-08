@@ -7,8 +7,11 @@
 #include "Kismet/GameplayStatics.h"
 #include "Misc/OutputDeviceNull.h"
 #include "Engine/World.h"
+#include "Async/TaskGraphInterfaces.h"
 
 #include <memory>
+#include <thread>
+#include <atomic>
 #include "AirBlueprintLib.h"
 #include "common/AirSimSettings.hpp"
 #include "common/ScalableClock.hpp"
@@ -566,10 +569,35 @@ void ASimModeBase::startApiServer()
 }
 void ASimModeBase::stopApiServer()
 {
-    if (api_server_ != nullptr) {
-        api_server_->stop();
-        api_server_.reset(nullptr);
+    if (api_server_ == nullptr)
+        return;
+
+    // Stop the async RPC server. Our rpclib patch makes rpc::server teardown
+    // close the acceptor/sessions so workers blocked in the reactor wake up.
+    api_server_->stop();
+
+    // A worker may instead be mid-RPC, blocked in RunCommandOnGameThread(wait=true)
+    // waiting for the game thread to run its queued task. Joining its thread here
+    // (we ARE the game thread, inside EndPlay) would deadlock. So destroy the
+    // server — whose destructor joins the workers — on a background thread, while
+    // this (game) thread pumps its task queue so those in-flight handlers can
+    // complete and their workers exit, letting the join finish.
+    msr::airlib::ApiServerBase* server = api_server_.release();
+    std::atomic<bool> destroyed{ false };
+    std::thread destroyer([server, &destroyed]() {
+        delete server; // ~RpcLibServerBase -> rpc::server::~server -> join_all()
+        destroyed.store(true, std::memory_order_release);
+    });
+
+    // Hard cap so a genuinely wedged worker can't pump us forever.
+    const double deadline = FPlatformTime::Seconds() + 10.0;
+    while (!destroyed.load(std::memory_order_acquire) && FPlatformTime::Seconds() < deadline) {
+        FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+        FPlatformProcess::Sleep(0.001f);
     }
+
+    destroyer.join();
+    api_server_ = nullptr;
 }
 bool ASimModeBase::isApiServerStarted()
 {

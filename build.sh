@@ -4,6 +4,17 @@ RPC_VERSION_FOLDER="rpclib-2.3.0"
 folder_name="Release"
 build_dir=build
 
+# Apply the local rpclib shutdown-deadlock patch to the (gitignored) downloaded
+# rpclib source before building. Idempotent: skips if already applied. Fixes the
+# UE editor hang on PIE Stop where rpc::server's destructor join_all() never
+# completes because io_service::stop() doesn't wake an idle reactor worker.
+# See patches/rpclib-2.3.0-shutdown-deadlock.patch.
+RPC_SERVER_CC="external/${RPC_VERSION_FOLDER:+rpclib/$RPC_VERSION_FOLDER}/lib/rpc/server.cc"
+if [ -f "$RPC_SERVER_CC" ] && ! grep -q "acceptor_.close(ec)" "$RPC_SERVER_CC"; then
+    echo "Applying rpclib shutdown-deadlock patch..."
+    patch -p1 < patches/rpclib-2.3.0-shutdown-deadlock.patch
+fi
+
 
 mkdir -p build
 cd build

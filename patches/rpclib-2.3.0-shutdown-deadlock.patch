@@ -1,0 +1,27 @@
+--- a/external/rpclib/rpclib-2.3.0/lib/rpc/server.cc
++++ b/external/rpclib/rpclib-2.3.0/lib/rpc/server.cc
+@@ -85,7 +85,24 @@
+     }
+ 
+     void stop() {
++        // Cancel all in-flight reactor operations before joining the workers.
++        // io_.stop() alone does not reliably wake a worker blocked in the
++        // reactor on an idle async_accept (or async_read on a quiet session) on
++        // macOS/arm64, which deadlocks the thread destroying the server (e.g.
++        // AirSim's game thread on PIE Stop). Closing the session sockets and the
++        // acceptor fd posts completions that wake those reactor waits so run()
++        // observes the stopped io_service and returns.
++        {
++            std::unique_lock<std::mutex> lock(sessions_mutex_);
++            auto sessions_copy = sessions_;
++            sessions_.clear();
++            lock.unlock();
++            for (auto &session : sessions_copy)
++                session->close();
++        }
+         io_.stop();
++        std::error_code ec;
++        acceptor_.close(ec);
+         loop_workers_.join_all();
+     }
+ 
